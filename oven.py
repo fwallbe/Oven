@@ -1,58 +1,27 @@
-# run_oven_pico.py  (DROP-IN REPLACEMENT WITH OUTLIER REJECTION + LOW MEMORY PLOTTING + HOLD TEMP NUDGE BUTTONS)
+# oven.py — Pi temperature profile controller (Pico ADC NTC thermistors + PI control + SSR PWM heater)
 import sys
 import time
 import glob
 import math
 import csv
+import statistics
+import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from collections import deque  # NEW
-
-from PySide6.QtCore import QThread, Signal
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QDoubleSpinBox, QMessageBox, QGroupBox
-)
-
-import pyqtgraph as pg
-from gpiozero.pins.rpigpio import RPiGPIOFactory
-from gpiozero import PWMOutputDevice, OutputDevice
-import serial
+from collections import deque
 
 
-# ============================================================
-# CSV / RESOURCE PATH HELPERS (NEW)
-# ============================================================
 def _bundle_base_dir() -> Path:
-    """
-    Returns a directory that is stable across:
-      - running as a .py file
-      - PyInstaller --onedir
-      - PyInstaller --onefile
-
-    Priority:
-      1) PyInstaller temp/unpack dir (sys._MEIPASS) for bundled resources
-      2) Directory of the executable (sys.executable) for external files next to the exe
-      3) Directory of this .py file for development
-    """
+    """Directory holding bundled files: PyInstaller unpack dir, the exe's dir, or this file's dir."""
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        try:
-            return Path(sys._MEIPASS).resolve()
-        except Exception:
-            pass
-
+        return Path(sys._MEIPASS).resolve()
     if getattr(sys, "frozen", False):
-        try:
-            return Path(sys.executable).resolve().parent
-        except Exception:
-            pass
-
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
 def resource_path(relative: str) -> Path:
-    """Resolve a resource path from the bundle base dir."""
     return _bundle_base_dir() / relative
 
 
@@ -60,100 +29,66 @@ def resource_path(relative: str) -> Path:
 # CONFIG (EDIT THESE ONLY)
 # ============================================================
 
-# ---- Frequencies / timing ----
-CONTROL_LOOP_HZ = 30.0            # sensor read + PID compute frequency (Hz)
+# ---- Timing ----
+CONTROL_LOOP_HZ = 1.0             # control rate; each tick uses the median of all Pico samples (~10) since the last
 PROFILE_MAP_HZ = 1.0              # setpoint map resolution (Hz)
+PLOT_HZ = 0.5                     # GUI plot redraw rate
+HISTORY_WINDOW_MIN = 30.0         # minutes of history kept for the plot
 
-# NEW: GUI plot update frequency (Hz)
-PLOT_HZ = 0.5                     # 0.5 Hz => redraw every 2 seconds
-
-# NEW: history window in minutes (bounded memory)
-HISTORY_WINDOW_MIN = 30.0         # keep last N minutes in RAM for plotting
-
-# PWM frequency for heater output (SSR recommended; do NOT use with a mechanical relay)
+# PWM frequency for heater output (SSR only; do NOT use with a mechanical relay)
 HEATER_PWM_HZ = 30.0
 
 # ---- GPIO pins (BCM) ----
-HEATER_GPIO_BCM = 18             # heater SSR/PWM pin
-FANS_GPIO_BCM = 21               # fan relay pin (ON/OFF)
+HEATER_GPIO_BCM = 18
+FANS_GPIO_BCM = 21
+FANS_RELAY_ACTIVE_HIGH = False    # relay is active-LOW (verified 2026-12-12)
 
-# Fan relay polarity
-FANS_RELAY_ACTIVE_HIGH = True    # set False if relay turns ON when GPIO is LOW
+# ---- Safety ----
+TEMP_MAX_C = 140.0                # ANY single sensor above this -> heater off + fault
+SENSOR_STALE_S = 5.0              # sensor without a valid reading this long is dropped from the average
+SENSOR_VALID_MIN_C = -30.0        # outside this range a reading is treated as a wiring fault (open/short)
+SENSOR_VALID_MAX_C = 250.0
 
-# ---- Temperature safety limits (°C) ----
-TEMP_MIN_C = 0.0
-TEMP_MAX_C = 140.0
+# ---- PI control ----
+# Tuned during calibration 2026-12-12: held 60..110 °C within ±0.2 °C. Steady duty was ~0.3 at all those temps.
+PID_KP = 0.22                     # duty per °C of error
+PID_KI = 0.002                    # duty per °C·s; slow on purpose — sensors lag the air ~25 °C at full power
+PID_I_BAND_C = 1.5                # integrate only within this error band (anti-windup)
+HEATER_BASE_DUTY = 0.3            # starting integral so the heater lands near the measured steady duty
 
-# ---- PID control parameters ----
-PID_KP = 0.22
-PID_KI = 0.03
-PID_KD = 0.0
-
-PID_OUTPUT_MIN = 0.0             # interpreted as duty request [0..1]
-PID_OUTPUT_MAX = 1.0
-
-INTEGRAL_MIN = -2.0              # anti-windup clamp (in "output-equivalent" units)
-INTEGRAL_MAX = 2.0
-
-# Profile quantization (setpoint accuracy)
+# ---- Profile ----
 SETPOINT_RES_C = 0.1
-
-# ---- Initial heat-up stage ----
-INITIAL_BAND_C = 0.2             # °C tolerance for "initial temp reached"
+INITIAL_BAND_C = 0.2              # "preheat reached" tolerance
+HOLD_NUDGE_STEP_C = 1.0           # each hold nudge click, °C
 
 # ---- Pico serial ----
 PICO_BAUD = 115200
-PICO_READ_TIMEOUT_S = 0.2        # serial timeout
+PICO_READ_TIMEOUT_S = 0.05
 
-# ---- ADC conversion ----
+# ---- ADC / thermistor model ----
 VREF = 3.3
 ADC_MAX = 65535
-
-# ---- Voltage divider / thermistor model ----
-R_FIXED_OHM = 10_000.0           # fixed resistor in the divider (ohms)
-NTC_R25_OHM = 10_000.0           # thermistor resistance at 25C (ohms)
-NTC_BETA_K = 3950.0              # Beta (K)
-NTC_T0_K = 25.0 + 273.15         # 25C in Kelvin
-
-# Wiring assumption:
+R_FIXED_OHM = 10_000.0
+NTC_R25_OHM = 10_000.0
+NTC_BETA_K = 3950.0
+NTC_T0_K = 25.0 + 273.15
 DIVIDER_PULLUP = True
 
-# Which sensor drives the controller PV (0,1,2)
-CONTROL_SENSOR_INDEX = 0
-
-# ---- Calibration LUT CSV ----
-CALIBRATION_CSV_FILENAME = "thermistor_calibration_20251230_184921.csv"
+# ---- Calibration LUT (maps model temp -> real temp, per sensor) ----
+CALIBRATION_CSV_FILENAME = "thermistor_calibration_20261212_183412.csv"   # run 1, 60..120 °C, 5 °C steps
 CALIBRATION_CSV_PATH = str(resource_path(CALIBRATION_CSV_FILENAME))
-
 ALLOW_UNCALIBRATED_FALLBACK = True
 
-# ---- Low-pass filter for temperature readings ----
-TEMP_LP_TAU_S = 5.0              # seconds (2..10 typical)
-
-# ---- NEW: Outlier rejection / plausibility checking ----
-OUTLIER_REJECTION_ENABLE = True
-
-# Hard plausible bounds (NOT your safety bounds) — used to reject obvious garbage spikes.
-# Keep this wide so you don't reject real values, but it should catch "impossible" readings.
-OUTLIER_ABS_MIN_C = -30.0
-OUTLIER_ABS_MAX_C = 250.0
-
-# Max physically plausible rate-of-change per sensor (°C/s).
-OUTLIER_MAX_SLEW_C_PER_S = 3.0
-
-# Additional allowance for tiny dt situations (°C).
-OUTLIER_MAX_STEP_C = 8.0
-
-# If a new sample is rejected, reuse last good value for that sensor (instead of NaN)
-OUTLIER_HOLD_LAST_GOOD = True
-
-# ---- NEW: Hold temp nudge buttons (during HOLD only) ----
-HOLD_NUDGE_STEP_C = 1.0          # each click adjusts hold setpoint by this many °C
-
 
 # ============================================================
-# Pico serial helpers
+# Hardware helpers
 # ============================================================
+def fans_on():
+    """Fans always run. pinctrl (not gpiozero) so the pin stays driven after this program exits."""
+    subprocess.run(["pinctrl", "set", str(FANS_GPIO_BCM), "op", "dh" if FANS_RELAY_ACTIVE_HIGH else "dl"],
+                   check=True)
+
+
 def find_pico_port() -> str:
     for pattern in ("/dev/ttyACM*", "/dev/ttyUSB*"):
         ports = sorted(glob.glob(pattern))
@@ -166,78 +101,41 @@ def parse_pico_line(line: str):
     parts = line.strip().split(",")
     if len(parts) != 4:
         raise ValueError(f"Bad column count: {parts}")
-    t_ms = int(parts[0])
-    r0 = int(parts[1]); r1 = int(parts[2]); r2 = int(parts[3])
-    return t_ms, r0, r1, r2
-
-
-def adc_to_volts(r: int) -> float:
-    r = max(0, min(int(r), ADC_MAX))
-    return (r / ADC_MAX) * VREF
-
-
-def volts_to_r_therm(v: float) -> float:
-    v = float(v)
-    v = max(1e-6, min(VREF - 1e-6, v))
-
-    if DIVIDER_PULLUP:
-        return R_FIXED_OHM * v / (VREF - v)
-    else:
-        return R_FIXED_OHM * (VREF - v) / v
-
-
-def r_therm_to_celsius(r_th: float) -> float:
-    r_th = max(1e-3, float(r_th))
-    inv_T = (1.0 / NTC_T0_K) + (1.0 / NTC_BETA_K) * math.log(r_th / NTC_R25_OHM)
-    T = 1.0 / inv_T
-    return T - 273.15
+    return int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
 
 
 def adc_to_temp_c(adc: int) -> float:
-    v = adc_to_volts(adc)
-    r_th = volts_to_r_therm(v)
-    return r_therm_to_celsius(r_th)
+    v = (max(0, min(int(adc), ADC_MAX)) / ADC_MAX) * VREF
+    v = max(1e-6, min(VREF - 1e-6, v))
+    r_th = R_FIXED_OHM * v / (VREF - v) if DIVIDER_PULLUP else R_FIXED_OHM * (VREF - v) / v
+    inv_t = (1.0 / NTC_T0_K) + (1.0 / NTC_BETA_K) * math.log(max(1e-3, r_th) / NTC_R25_OHM)
+    return 1.0 / inv_t - 273.15
 
 
 # ============================================================
 # Calibration LUT + interpolation
 # ============================================================
 def _interp_extrap(x: float, xp: list[float], yp: list[float]) -> float:
-    if not xp or not yp or len(xp) != len(yp) or len(xp) < 2:
+    """Piecewise-linear interpolation, linear extrapolation from the end segments."""
+    if len(xp) < 2:
         return float("nan")
-
     if x <= xp[0]:
-        x0, x1 = xp[0], xp[1]
-        y0, y1 = yp[0], yp[1]
-        dx = x1 - x0
-        if abs(dx) < 1e-12:
-            return y0
-        return y0 + (x - x0) * (y1 - y0) / dx
-
-    if x >= xp[-1]:
-        x0, x1 = xp[-2], xp[-1]
-        y0, y1 = yp[-2], yp[-1]
-        dx = x1 - x0
-        if abs(dx) < 1e-12:
-            return y1
-        return y1 + (x - x1) * (y1 - y0) / dx
-
-    lo = 0
-    hi = len(xp) - 1
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if x < xp[mid]:
-            hi = mid
-        else:
-            lo = mid
-
-    x0, x1 = xp[lo], xp[hi]
-    y0, y1 = yp[lo], yp[hi]
-    dx = x1 - x0
-    if abs(dx) < 1e-12:
+        i = 0
+    elif x >= xp[-1]:
+        i = len(xp) - 2
+    else:
+        lo, hi = 0, len(xp) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if x < xp[mid]:
+                hi = mid
+            else:
+                lo = mid
+        i = lo
+    x0, x1, y0, y1 = xp[i], xp[i + 1], yp[i], yp[i + 1]
+    if abs(x1 - x0) < 1e-12:
         return y0
-    t = (x - x0) / dx
-    return y0 + t * (y1 - y0)
+    return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
 
 
 class ThermistorCalibrator:
@@ -247,81 +145,83 @@ class ThermistorCalibrator:
         self.note = ""
         self.xp = [[], [], []]
         self.yp = [[], [], []]
-        self._load()
-
-    def _load(self):
         try:
             rows = []
-            with open(self.csv_path, "r", newline="") as f:
+            with open(csv_path, newline="") as f:
                 reader = csv.DictReader(f)
                 required = {"real_temp_c", "thermometer0_c", "thermometer1_c", "thermometer2_c"}
-                if not reader.fieldnames:
-                    raise ValueError("CSV has no header row.")
-                missing = required - set(reader.fieldnames)
+                missing = required - set(reader.fieldnames or [])
                 if missing:
                     raise ValueError(f"CSV missing columns: {sorted(missing)}")
-
                 for r in reader:
                     try:
-                        real = float(r["real_temp_c"])
-                        t0 = float(r["thermometer0_c"])
-                        t1 = float(r["thermometer1_c"])
-                        t2 = float(r["thermometer2_c"])
-                        if any(math.isnan(v) for v in (real, t0, t1, t2)):
-                            continue
-                        rows.append((real, t0, t1, t2))
-                    except Exception:
+                        vals = [float(r[k]) for k in ("real_temp_c", "thermometer0_c", "thermometer1_c", "thermometer2_c")]
+                    except (TypeError, ValueError):
                         continue
-
+                    if not any(math.isnan(v) for v in vals):
+                        rows.append(vals)
             if len(rows) < 2:
                 raise ValueError("Need at least 2 calibration rows to interpolate.")
-
             for i in range(3):
-                pairs = []
-                for (real, t0, t1, t2) in rows:
-                    meas = [t0, t1, t2][i]
-                    pairs.append((meas, real))
-
-                pairs.sort(key=lambda p: p[0])
-
-                collapsed_x = []
-                collapsed_y = []
-                k = 0
-                while k < len(pairs):
-                    xk = pairs[k][0]
-                    ys = [pairs[k][1]]
-                    k += 1
-                    while k < len(pairs) and abs(pairs[k][0] - xk) < 1e-9:
-                        ys.append(pairs[k][1])
-                        k += 1
-                    collapsed_x.append(xk)
-                    collapsed_y.append(sum(ys) / len(ys))
-
-                self.xp[i] = collapsed_x
-                self.yp[i] = collapsed_y
-
+                pairs = sorted((row[i + 1], row[0]) for row in rows)
+                # Average duplicates of the same measured value
+                xs, ys = [], []
+                for meas, real in pairs:
+                    if xs and abs(meas - xs[-1]) < 1e-9:
+                        n = ys[-1][1] + 1
+                        ys[-1] = ((ys[-1][0] * (n - 1) + real) / n, n)
+                    else:
+                        xs.append(meas)
+                        ys.append((real, 1))
+                self.xp[i] = xs
+                self.yp[i] = [y for y, _ in ys]
             self.ok = True
-            self.note = f"Calibration loaded from {self.csv_path}"
+            self.note = f"Calibration: {Path(csv_path).name}"
         except Exception as e:
-            self.ok = False
             self.note = f"Calibration load failed: {e}"
 
     def calibrate(self, meas_temp_c: float, sensor_index: int) -> float:
-        if math.isnan(meas_temp_c):
-            return float("nan")
-        if not self.ok:
+        if math.isnan(meas_temp_c) or not self.ok:
             return meas_temp_c
-        i = int(sensor_index)
-        return _interp_extrap(meas_temp_c, self.xp[i], self.yp[i])
+        return _interp_extrap(meas_temp_c, self.xp[sensor_index], self.yp[sensor_index])
 
 
 # ============================================================
-# Low-pass filter helper
+# Sensor reading: median per tick, per-sensor validity + staleness (never freezes)
 # ============================================================
-def lp_alpha(dt: float, tau: float) -> float:
-    dt = max(1e-6, float(dt))
-    tau = max(1e-6, float(tau))
-    return dt / (tau + dt)
+class SensorReader:
+    def __init__(self, ser, cal: ThermistorCalibrator):
+        self.ser = ser
+        self.cal = cal
+        self.last_valid_t: list[float | None] = [None, None, None]
+        self.last_temp = [float("nan")] * 3
+
+    def read(self, now: float) -> tuple[list[float], list[bool]]:
+        """Return (calibrated temps, ok flags). A sensor is ok if it had a valid reading within SENSOR_STALE_S."""
+        samples = [[], [], []]
+        while self.ser.in_waiting or not any(samples):
+            raw = self.ser.readline()
+            if not raw:
+                break
+            try:
+                _, *adc = parse_pico_line(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            for i in range(3):
+                samples[i].append(adc_to_temp_c(adc[i]))
+
+        for i in range(3):
+            if not samples[i]:
+                continue
+            # Median of this tick's samples kills single spikes without any memory that could lock up.
+            t = self.cal.calibrate(statistics.median(samples[i]), i)
+            if SENSOR_VALID_MIN_C <= t <= SENSOR_VALID_MAX_C:
+                self.last_temp[i] = t
+                self.last_valid_t[i] = now
+
+        ok = [lt is not None and now - lt <= SENSOR_STALE_S for lt in self.last_valid_t]
+        temps = [self.last_temp[i] if ok[i] else float("nan") for i in range(3)]
+        return temps, ok
 
 
 # ============================================================
@@ -340,849 +240,411 @@ def quantize_temp(x: float) -> float:
     return round(x / SETPOINT_RES_C) * SETPOINT_RES_C
 
 
-def build_profile(
-    start_temp_c: float,
-    ramp_c_per_min: float,
-    hold_temp_c: float,
-    hold_time_min: float,
-    soak_c_per_min: float,
-    end_temp_c: float,
-) -> Profile:
+def build_profile(start_temp_c, ramp_c_per_min, hold_temp_c, hold_time_min, soak_c_per_min, end_temp_c) -> Profile:
     if ramp_c_per_min <= 0:
         raise ValueError("Ramp rate must be > 0")
     if soak_c_per_min <= 0:
         raise ValueError("Soak rate must be > 0")
     if hold_time_min < 0:
         raise ValueError("Hold time must be >= 0")
-    if PROFILE_MAP_HZ <= 0:
-        raise ValueError("PROFILE_MAP_HZ must be > 0")
 
     dt = 1.0 / PROFILE_MAP_HZ
-    ramp_c_per_s = ramp_c_per_min / 60.0
-    soak_c_per_s = soak_c_per_min / 60.0
-
     t_s: list[int] = []
     sp: list[float] = []
 
-    temp = start_temp_c
-    direction = 1.0 if hold_temp_c >= start_temp_c else -1.0
-    rate = ramp_c_per_s * direction
+    def ramp(temp, t, target, rate_per_min):
+        direction = 1.0 if target >= temp else -1.0
+        step = rate_per_min / 60.0 * dt * direction
+        while (target - temp) * direction > 0:
+            temp += step
+            t += dt
+            if t > 24 * 3600:
+                raise ValueError("Profile exceeds 24 hours — check rates/targets")
+            t_s.append(int(round(t)))
+            sp.append(quantize_temp(temp))
+        if sp:
+            sp[-1] = quantize_temp(target)
+        return target, t
 
-    t = 0.0
-    while True:
-        t_s.append(int(round(t)))
-        sp.append(quantize_temp(temp))
+    t_s.append(0)
+    sp.append(quantize_temp(start_temp_c))
+    temp, t = ramp(start_temp_c, 0.0, hold_temp_c, ramp_c_per_min)
 
-        if (direction > 0 and temp >= hold_temp_c) or (direction < 0 and temp <= hold_temp_c):
-            break
-
-        temp += rate * dt
-        t += dt
-
-        if t > 24 * 3600:
-            raise ValueError("Ramp phase exceeded 24 hours — check rates/targets")
-
-    # Force the last ramp point to be exactly hold_temp
-    sp[-1] = quantize_temp(hold_temp_c)
-    temp = hold_temp_c
-
-    # Hold section (1 Hz in seconds)
     hold_start_s = t_s[-1]
     hold_s = int(round(hold_time_min * 60))
-    hold_end_s = hold_start_s + hold_s
-
     for _ in range(hold_s):
         t += 1.0
         t_s.append(int(round(t)))
         sp.append(quantize_temp(temp))
+    hold_end_s = hold_start_s + hold_s
 
-    # Soak to end (uses dt=1/PROFILE_MAP_HZ)
-    direction2 = 1.0 if end_temp_c >= temp else -1.0
-    rate2 = soak_c_per_s * direction2
-
-    while True:
-        if (direction2 > 0 and temp >= end_temp_c) or (direction2 < 0 and temp <= end_temp_c):
-            break
-        temp += rate2 * dt
-        t += dt
-        t_s.append(int(round(t)))
-        sp.append(quantize_temp(temp))
-
-        if t > 24 * 3600:
-            raise ValueError("Soak phase exceeded 24 hours — check rates/targets")
-
-    if sp:
-        sp[-1] = quantize_temp(end_temp_c)
-
-    total_s = t_s[-1] if t_s else 0
-    return Profile(t_s=t_s, sp_c=sp, total_s=total_s, hold_start_s=hold_start_s, hold_end_s=hold_end_s)
+    ramp(temp, t, end_temp_c, soak_c_per_min)
+    return Profile(t_s=t_s, sp_c=sp, total_s=t_s[-1], hold_start_s=hold_start_s, hold_end_s=hold_end_s)
 
 
 # ============================================================
-# PID controller
+# PI controller with conditional integration
 # ============================================================
-class PID:
-    def __init__(self, kp: float, ki: float, kd: float,
-                 out_min: float, out_max: float,
-                 i_min: float, i_max: float):
-        self.kp = kp
-        self.ki = ki
-        self.kd = kd
-        self.out_min = out_min
-        self.out_max = out_max
-        self.i_min = i_min
-        self.i_max = i_max
+class PI:
+    def __init__(self):
+        self.integral = HEATER_BASE_DUTY / PID_KI
 
-        self.integral = 0.0
-        self.prev_err = 0.0
-        self.prev_t = None
-
-    def reset(self):
-        self.integral = 0.0
-        self.prev_err = 0.0
-        self.prev_t = None
-
-    def update(self, setpoint: float, measurement: float, t_now: float) -> float:
-        if self.prev_t is None:
-            self.prev_t = t_now
-            self.prev_err = setpoint - measurement
-            return 0.0
-
-        dt = max(1e-6, t_now - self.prev_t)
+    def update(self, setpoint: float, measurement: float, dt: float) -> float:
         err = setpoint - measurement
-
-        self.integral += err * dt
-        self.integral = max(self.i_min, min(self.integral, self.i_max))
-
-        derr = (err - self.prev_err) / dt
-
-        u = (self.kp * err) + (self.ki * self.integral) + (self.kd * derr)
-        u = max(self.out_min, min(u, self.out_max))
-
-        self.prev_err = err
-        self.prev_t = t_now
-        return u
+        if abs(err) < PID_I_BAND_C:
+            self.integral = min(max(self.integral + err * dt, 0.0), 1.0 / PID_KI)
+        return min(max(PID_KP * err + PID_KI * self.integral, 0.0), 1.0)
 
 
 # ============================================================
 # Control thread (reads Pico + drives heater via PWM)
 # ============================================================
-class ControlThread(QThread):
-    update = Signal(dict)
-    fault = Signal(str)
+def _make_control_thread_class():
+    from PySide6.QtCore import QThread, Signal
+    from gpiozero import PWMOutputDevice
+    from gpiozero.pins.rpigpio import RPiGPIOFactory
+    import serial
 
-    def __init__(self, profile: Profile, initial_target_c: float, parent=None):
-        super().__init__(parent)
-        self.profile = profile
-        self.initial_target_c = float(initial_target_c)
-        self._running = True
-        self._force_off = False
+    class ControlThread(QThread):
+        update = Signal(dict)
+        fault = Signal(str)
 
-        self.heater = PWMOutputDevice(
-            HEATER_GPIO_BCM,
-            active_high=True,
-            initial_value=0.0,
-            frequency=HEATER_PWM_HZ,
-            pin_factory=RPiGPIOFactory()
-        )
+        def __init__(self, profile: Profile, initial_target_c: float, parent=None):
+            super().__init__(parent)
+            self.profile = profile
+            self.initial_target_c = float(initial_target_c)
+            self._running = True
+            self._force_off = False
+            self._hold_lock = threading.Lock()
+            self._hold_offset_c = 0.0
 
-        self.pid = PID(
-            kp=PID_KP, ki=PID_KI, kd=PID_KD,
-            out_min=PID_OUTPUT_MIN, out_max=PID_OUTPUT_MAX,
-            i_min=INTEGRAL_MIN, i_max=INTEGRAL_MAX
-        )
+            self.cal = ThermistorCalibrator(CALIBRATION_CSV_PATH)
+            if not self.cal.ok and not ALLOW_UNCALIBRATED_FALLBACK:
+                raise RuntimeError(self.cal.note)
 
-        self._ser = None
+            self.heater = PWMOutputDevice(HEATER_GPIO_BCM, active_high=True, initial_value=0.0,
+                                          frequency=HEATER_PWM_HZ, pin_factory=RPiGPIOFactory())
+            self._serial_mod = serial
 
-        self.cal = ThermistorCalibrator(CALIBRATION_CSV_PATH)
-        if (not self.cal.ok) and (not ALLOW_UNCALIBRATED_FALLBACK):
-            raise RuntimeError(self.cal.note)
+        def stop(self):
+            self._running = False
 
-        self._lp = [float("nan"), float("nan"), float("nan")]
-        self._lp_last_t = None
-        self._last_temps = [float("nan"), float("nan"), float("nan")]
-
-        # Outlier rejection state
-        self._last_good_cal = [float("nan"), float("nan"), float("nan")]
-        self._last_good_t = None
-        self._reject_count_total = 0
-        self._reject_count_last = 0
-
-        # NEW: hold-temp offset that can be nudged from GUI (thread-safe)
-        self._hold_lock = threading.Lock()
-        self._hold_offset_c = 0.0  # applied ONLY during hold window
-
-    def stop(self):
-        self._running = False
-
-    def force_heater_off(self):
-        self._force_off = True
-        try:
-            self.heater.value = 0.0
-            self.heater.off()
-        except Exception:
-            pass
-
-    # NEW: called from GUI thread
-    def adjust_hold(self, delta_c: float):
-        with self._hold_lock:
-            self._hold_offset_c += float(delta_c)
-
-    def _get_hold_offset(self) -> float:
-        with self._hold_lock:
-            return float(self._hold_offset_c)
-
-    def _open_pico(self):
-        port = find_pico_port()
-        self._ser = serial.Serial(port, baudrate=PICO_BAUD, timeout=PICO_READ_TIMEOUT_S)
-        self._ser.reset_input_buffer()
-
-    def _apply_lowpass(self, x_cal, now_t: float):
-        if self._lp_last_t is None:
-            self._lp_last_t = now_t
-        dt = max(1e-6, now_t - self._lp_last_t)
-        a = lp_alpha(dt, TEMP_LP_TAU_S)
-
-        y = self._lp[:]
-        for i in range(3):
-            xi = float(x_cal[i])
-            yi = float(y[i])
-
-            if math.isnan(xi):
-                continue
-            if math.isnan(yi):
-                y[i] = xi
-            else:
-                y[i] = yi + a * (xi - yi)
-
-        self._lp = y
-        self._lp_last_t = now_t
-        return self._lp
-
-    def _reject_outliers(self, t_cal: list[float], now_t: float) -> list[float]:
-        self._reject_count_last = 0
-
-        if not OUTLIER_REJECTION_ENABLE:
-            self._last_good_cal = list(t_cal)
-            self._last_good_t = now_t
-            return t_cal
-
-        cleaned = list(t_cal)
-
-        if self._last_good_t is None:
-            self._last_good_cal = list(t_cal)
-            self._last_good_t = now_t
-            return cleaned
-
-        dt = max(1e-6, now_t - self._last_good_t)
-
-        for i in range(3):
-            x = float(cleaned[i])
-
-            if math.isnan(x):
-                if OUTLIER_HOLD_LAST_GOOD and (not math.isnan(self._last_good_cal[i])):
-                    cleaned[i] = float(self._last_good_cal[i])
-                    self._reject_count_last += 1
-                continue
-
-            if x < OUTLIER_ABS_MIN_C or x > OUTLIER_ABS_MAX_C:
-                if OUTLIER_HOLD_LAST_GOOD and (not math.isnan(self._last_good_cal[i])):
-                    cleaned[i] = float(self._last_good_cal[i])
-                else:
-                    cleaned[i] = float("nan")
-                self._reject_count_last += 1
-                continue
-
-            prev = float(self._last_good_cal[i])
-            if math.isnan(prev):
-                continue
-
-            max_allowed = (OUTLIER_MAX_SLEW_C_PER_S * dt) + OUTLIER_MAX_STEP_C
-            if abs(x - prev) > max_allowed:
-                if OUTLIER_HOLD_LAST_GOOD:
-                    cleaned[i] = prev
-                else:
-                    cleaned[i] = float("nan")
-                self._reject_count_last += 1
-                continue
-
-        self._last_good_cal = list(cleaned)
-        self._last_good_t = now_t
-
-        self._reject_count_total += self._reject_count_last
-        return cleaned
-
-    def _read_latest_temps(self):
-        if self._ser is None:
-            return self._last_temps
-
-        got_any = False
-        last_raw_model = None
-
-        for _ in range(30):
-            raw = self._ser.readline()
-            if not raw:
-                break
-
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
-            if line.startswith("Pico ADC started"):
-                continue
-
+        def force_heater_off(self):
+            self._force_off = True
             try:
-                _, r0, r1, r2 = parse_pico_line(line)
-                t0m = adc_to_temp_c(r0)
-                t1m = adc_to_temp_c(r1)
-                t2m = adc_to_temp_c(r2)
-                last_raw_model = [t0m, t1m, t2m]
-                got_any = True
+                self.heater.value = 0.0
             except Exception:
-                continue
+                pass
 
-        if not got_any or last_raw_model is None:
-            return self._last_temps
+        def adjust_hold(self, delta_c: float):
+            with self._hold_lock:
+                self._hold_offset_c += float(delta_c)
 
-        t_cal = [
-            self.cal.calibrate(last_raw_model[0], 0),
-            self.cal.calibrate(last_raw_model[1], 1),
-            self.cal.calibrate(last_raw_model[2], 2),
-        ]
+        def run(self):
+            ser = None
+            try:
+                ser = self._serial_mod.Serial(find_pico_port(), baudrate=PICO_BAUD, timeout=PICO_READ_TIMEOUT_S)
+                ser.reset_input_buffer()
+                reader = SensorReader(ser, self.cal)
+                pi = PI()
+                period = 1.0 / CONTROL_LOOP_HZ
+                wall_t0 = time.time()
+                profile_t0 = None            # set when preheat is reached
+                idx = 0
+                last_t = time.time()
 
-        now_t = time.time()
-        t_cal_clean = self._reject_outliers(t_cal, now_t)
-        t_filt = self._apply_lowpass(t_cal_clean, now_t)
+                while self._running:
+                    loop_start = time.time()
+                    time.sleep(max(0.0, period - (loop_start - last_t)))
+                    now = time.time()
+                    dt = now - last_t
+                    last_t = now
 
-        self._last_temps = list(t_filt)
-        return self._last_temps
+                    temps, ok = reader.read(now)
+                    valid = [t for t, k in zip(temps, ok) if k]
+                    if any(t > TEMP_MAX_C for t in valid):
+                        raise RuntimeError(f"Over-temperature: sensors {temps} °C > {TEMP_MAX_C} °C")
+                    if not valid:
+                        if now - wall_t0 > SENSOR_STALE_S:
+                            raise RuntimeError("Lost temperature data from all sensors")
+                        self.heater.value = 0.0
+                        continue
+                    pv = sum(valid) / len(valid)
 
-    def _get_average_pv(self, temps):
-        valid_temps = [t for t in temps if not math.isnan(t)]
-        if not valid_temps:
-            return float("nan")
-        return sum(valid_temps) / len(valid_temps)
+                    in_hold = False
+                    hold_offset = 0.0
+                    if profile_t0 is None:
+                        stage = "initial"
+                        t_stage = int(now - wall_t0)
+                        sp = self.initial_target_c
+                        if pv >= sp - INITIAL_BAND_C:
+                            profile_t0 = now
+                    else:
+                        stage = "profile"
+                        t_stage = int(now - profile_t0)
+                        while idx + 1 < len(self.profile.t_s) and t_stage >= self.profile.t_s[idx + 1]:
+                            idx += 1
+                        sp = self.profile.sp_c[idx]
+                        in_hold = self.profile.hold_start_s <= t_stage <= self.profile.hold_end_s
+                        if in_hold:
+                            with self._hold_lock:
+                                held = min(TEMP_MAX_C, quantize_temp(sp + self._hold_offset_c))
+                                self._hold_offset_c = held - sp   # keep GUI offset consistent with clamping
+                                hold_offset = self._hold_offset_c
+                            sp = held
 
-    def run(self):
-        wall_t0 = time.time()
-        self.pid.reset()
+                    duty = 0.0 if self._force_off else pi.update(sp, pv, dt)
+                    self.heater.value = duty
+                    done = stage == "profile" and t_stage >= self.profile.total_s
 
-        try:
-            self._open_pico()
-
-            reached_initial = False
-            while self._running and not reached_initial:
-                loop_start = time.time()
-                total_elapsed_s = int(loop_start - wall_t0)
-
-                temps = self._read_latest_temps()
-                pv = self._get_average_pv(temps)
-
-                if math.isnan(pv):
+                    bad = [str(i) for i in range(3) if not ok[i]]
                     self.update.emit({
-                        "stage": "initial",
-                        "t_total_s": total_elapsed_s,
-                        "t_stage_s": total_elapsed_s,
-                        "setpoint_c": self.initial_target_c,
-                        "actual_c": float("nan"),
-                        "temps_c": temps,
-                        "forced_off": self._force_off,
-                        "duty": 0.0,
-                        "done": False,
-                        "in_hold": False,
-                        "hold_target_c": float("nan"),
-                        "hold_offset_c": 0.0,
-                        "note": f"Waiting for Pico data... | {self.cal.note}"
+                        "stage": stage, "t_total_s": int(now - wall_t0), "t_stage_s": t_stage,
+                        "setpoint_c": sp, "actual_c": pv, "temps_c": temps, "sensor_ok": ok,
+                        "forced_off": self._force_off, "duty": duty, "done": done,
+                        "in_hold": in_hold, "hold_target_c": sp if in_hold else float("nan"),
+                        "hold_offset_c": hold_offset,
+                        "note": self.cal.note + (f" | SENSOR FAULT: {','.join(bad)} dropped" if bad else ""),
                     })
-                    time.sleep(0.1)
-                    continue
-
-                if pv > TEMP_MAX_C or pv < TEMP_MIN_C:
-                    self.force_heater_off()
-                    self.fault.emit(f"Average temp out of bounds: {pv:.2f} °C")
-                    return
-
-                duty = 0.0 if self._force_off else self.pid.update(
-                    setpoint=self.initial_target_c, measurement=pv, t_now=loop_start
-                )
-
-                self.heater.value = 0.0 if self._force_off else float(max(0.0, min(1.0, duty)))
-                reached_initial = (pv >= (self.initial_target_c - INITIAL_BAND_C))
-
-                rej_note = f" | outlier_rej(last={self._reject_count_last}, total={self._reject_count_total})" if OUTLIER_REJECTION_ENABLE else ""
-                self.update.emit({
-                    "stage": "initial",
-                    "t_total_s": total_elapsed_s,
-                    "t_stage_s": total_elapsed_s,
-                    "setpoint_c": self.initial_target_c,
-                    "actual_c": pv,
-                    "temps_c": temps,
-                    "forced_off": self._force_off,
-                    "duty": duty,
-                    "done": False,
-                    "in_hold": False,
-                    "hold_target_c": float("nan"),
-                    "hold_offset_c": 0.0,
-                    "note": f"{self.cal.note} (using AVG of sensors){rej_note}"
-                })
-
-                period = 1.0 / CONTROL_LOOP_HZ
-                time.sleep(max(0.0, period - (time.time() - loop_start)))
-
-            if not self._running:
+                    if done:
+                        break
+            except Exception as e:
                 self.force_heater_off()
-                return
-
-            self.pid.reset()
-
-            profile_start = time.time()
-            idx = 0
-
-            while self._running:
-                loop_start = time.time()
-                total_elapsed_s = int(loop_start - wall_t0)
-                elapsed_profile_s = int(loop_start - profile_start)
-
-                while (idx + 1 < len(self.profile.t_s)) and (elapsed_profile_s >= self.profile.t_s[idx + 1]):
-                    idx += 1
-
-                base_sp = self.profile.sp_c[idx] if self.profile.sp_c else 0.0
-
-                # NEW: apply hold nudging only during the HOLD window
-                in_hold = (elapsed_profile_s >= self.profile.hold_start_s) and (elapsed_profile_s <= self.profile.hold_end_s)
-                hold_offset = self._get_hold_offset() if in_hold else 0.0
-
-                sp = base_sp
-                if in_hold:
-                    sp = quantize_temp(base_sp + hold_offset)
-                    sp = max(TEMP_MIN_C, min(TEMP_MAX_C, sp))  # keep setpoint within safety bounds
-
-                    # If clamping prevented further motion, keep offset consistent so GUI display makes sense
-                    with self._hold_lock:
-                        self._hold_offset_c = sp - base_sp
-
-                temps = self._read_latest_temps()
-                pv = self._get_average_pv(temps)
-
-                if math.isnan(pv):
-                    self.force_heater_off()
-                    self.fault.emit("Lost temperature data (Average is NaN)")
-                    break
-
-                if pv > TEMP_MAX_C or pv < TEMP_MIN_C:
-                    self.force_heater_off()
-                    self.fault.emit(f"Average temp out of bounds: {pv:.2f} °C")
-                    break
-
-                duty = 0.0 if self._force_off else self.pid.update(setpoint=sp, measurement=pv, t_now=loop_start)
-                self.heater.value = 0.0 if self._force_off else float(max(0.0, min(1.0, duty)))
-
-                done = (elapsed_profile_s >= self.profile.total_s)
-
-                rej_note = f" | outlier_rej(last={self._reject_count_last}, total={self._reject_count_total})" if OUTLIER_REJECTION_ENABLE else ""
-                self.update.emit({
-                    "stage": "profile",
-                    "t_total_s": total_elapsed_s,
-                    "t_stage_s": elapsed_profile_s,
-                    "setpoint_c": sp,
-                    "actual_c": pv,
-                    "temps_c": temps,
-                    "forced_off": self._force_off,
-                    "duty": duty,
-                    "done": done,
-                    "in_hold": in_hold,
-                    "hold_target_c": (sp if in_hold else float("nan")),
-                    "hold_offset_c": (self._get_hold_offset() if in_hold else 0.0),
-                    "note": f"{self.cal.note} (using AVG of sensors){rej_note}"
-                })
-
-                if done:
-                    self.force_heater_off()
-                    break
-
-                period = 1.0 / CONTROL_LOOP_HZ
-                time.sleep(max(0.0, period - (time.time() - loop_start)))
-
-        except Exception as e:
-            self.force_heater_off()
-            self.fault.emit(str(e))
-        finally:
-            try:
+                self.fault.emit(str(e))
+            finally:
                 self.force_heater_off()
-            except Exception:
-                pass
-            try:
-                if self._ser is not None:
-                    self._ser.close()
-            except Exception:
-                pass
+                if ser is not None:
+                    ser.close()
+                self.heater.close()
+
+    return ControlThread
 
 
 # ============================================================
 # GUI
 # ============================================================
-class MainWindow(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Pi Temperature Profile Controller (Pico ADC NTC + PID + PWM)")
+def run_gui():
+    from PySide6.QtWidgets import (
+        QApplication, QWidget, QVBoxLayout, QHBoxLayout,
+        QLabel, QPushButton, QDoubleSpinBox, QMessageBox, QGroupBox
+    )
+    import pyqtgraph as pg
 
-        self.fans = OutputDevice(FANS_GPIO_BCM, active_high=FANS_RELAY_ACTIVE_HIGH, initial_value=False)
-        self.fans_on = False
+    ControlThread = _make_control_thread_class()
 
-        self.initial_temp = QDoubleSpinBox()
-        self.initial_temp.setRange(-50.0, 200.0)
-        self.initial_temp.setValue(25.0)
-        self.initial_temp.setSuffix(" °C")
+    class MainWindow(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Oven Profile Controller")
+            fans_on()
 
-        self.ramp = QDoubleSpinBox(); self.ramp.setRange(0.1, 200.0); self.ramp.setValue(10.0); self.ramp.setSuffix(" °C/min")
-        self.hold_temp = QDoubleSpinBox(); self.hold_temp.setRange(-50.0, 200.0); self.hold_temp.setValue(60.0); self.hold_temp.setSuffix(" °C")
-        self.hold_time = QDoubleSpinBox(); self.hold_time.setRange(0.0, 999.0); self.hold_time.setValue(10.0); self.hold_time.setSuffix(" min")
-        self.soak = QDoubleSpinBox(); self.soak.setRange(0.1, 200.0); self.soak.setValue(10.0); self.soak.setSuffix(" °C/min")
-        self.end_temp = QDoubleSpinBox(); self.end_temp.setRange(-50.0, 200.0); self.end_temp.setValue(25.0); self.end_temp.setSuffix(" °C")
+            def spin(lo, hi, val, suffix):
+                s = QDoubleSpinBox()
+                s.setRange(lo, hi)
+                s.setValue(val)
+                s.setSuffix(suffix)
+                return s
 
-        self.btn_generate = QPushButton("Generate Profile")
-        self.btn_start = QPushButton("Start")
-        self.btn_stop = QPushButton("Stop")
-        self.btn_stop.setEnabled(False)
+            self.initial_temp = spin(-50.0, 200.0, 25.0, " °C")
+            self.ramp = spin(0.1, 200.0, 10.0, " °C/min")
+            self.hold_temp = spin(-50.0, 200.0, 60.0, " °C")
+            self.hold_time = spin(0.0, 999.0, 10.0, " min")
+            self.soak = spin(0.1, 200.0, 10.0, " °C/min")
+            self.end_temp = spin(-50.0, 200.0, 25.0, " °C")
 
-        self.btn_fans = QPushButton("Fans: OFF")
-        self.btn_fans.setMinimumHeight(40)
-
-        self.btn_emergency_off = QPushButton("⛔ EMERGENCY HEATER OFF")
-        self.btn_emergency_off.setMinimumHeight(70)
-        self.btn_emergency_off.setStyleSheet("""
-            QPushButton {
-                font-size: 22px;
-                font-weight: 800;
-                background-color: #b00020;
-                color: white;
-                border-radius: 12px;
-                padding: 12px;
-            }
-            QPushButton:pressed { background-color: #7a0016; }
-        """)
-
-        # NEW: hold nudge controls
-        self.btn_hold_down = QPushButton("▼ Hold -")
-        self.btn_hold_up = QPushButton("▲ Hold +")
-        self.btn_hold_down.setEnabled(False)
-        self.btn_hold_up.setEnabled(False)
-        self.btn_hold_down.setMinimumHeight(40)
-        self.btn_hold_up.setMinimumHeight(40)
-
-        self.lbl_hold = QLabel("Hold adjust: --")
-        self.lbl_hold.setStyleSheet("font-weight: 700;")
-
-        self.lbl_status = QLabel(
-            f"Status: idle | heaterGPIO={HEATER_GPIO_BCM} | fansGPIO={FANS_GPIO_BCM} | loop={CONTROL_LOOP_HZ}Hz | PWM={HEATER_PWM_HZ}Hz"
-            f" | cal={CALIBRATION_CSV_PATH} | LPF tau={TEMP_LP_TAU_S}s | plot={PLOT_HZ}Hz | window={HISTORY_WINDOW_MIN}min"
-            f" | outlier_rej={'ON' if OUTLIER_REJECTION_ENABLE else 'OFF'} (slew={OUTLIER_MAX_SLEW_C_PER_S}°C/s, step={OUTLIER_MAX_STEP_C}°C)"
-            f" | hold_nudge_step={HOLD_NUDGE_STEP_C}°C"
-        )
-        self.lbl_now = QLabel("stage=-- | t=-- min | SP=-- °C | PV=-- °C | avg=-- °C | T0/T1/T2=--/--/-- | heater=-- | duty=--")
-
-        pg.setConfigOptions(antialias=True)
-        self.plot = pg.PlotWidget()
-        self.plot.setLabel("bottom", "Time (min)")
-        self.plot.setLabel("left", "Temperature (°C)")
-        self.plot.addLegend()
-
-        self.curve_sp = self.plot.plot([], [], name="Setpoint", pen=pg.mkPen(width=3))
-        self.curve_avg = self.plot.plot([], [], name="Average", pen=pg.mkPen(width=2))
-        self.curve_t0 = self.plot.plot([], [], name="Temp sensor0 (cal+LPF)", pen=pg.mkPen(width=1))
-        self.curve_t1 = self.plot.plot([], [], name="Temp sensor1 (cal+LPF)", pen=pg.mkPen(width=1))
-        self.curve_t2 = self.plot.plot([], [], name="Temp sensor2 (cal+LPF)", pen=pg.mkPen(width=1))
-        self.curve_pv = self.plot.plot([], [], name=f"PV (sensor{CONTROL_SENSOR_INDEX})", pen=pg.mkPen(width=1))
-
-        # bounded ring buffers (deques)
-        max_samples = max(10, int(HISTORY_WINDOW_MIN * 60.0 * CONTROL_LOOP_HZ))
-        self.hist_t_min = deque(maxlen=max_samples)
-        self.hist_sp    = deque(maxlen=max_samples)
-        self.hist_avg   = deque(maxlen=max_samples)
-        self.hist_pv    = deque(maxlen=max_samples)
-        self.hist_t0    = deque(maxlen=max_samples)
-        self.hist_t1    = deque(maxlen=max_samples)
-        self.hist_t2    = deque(maxlen=max_samples)
-
-        # redraw throttling
-        self._last_plot_update_t = 0.0
-        self._plot_period_s = 1.0 / max(1e-6, float(PLOT_HZ))
-
-        self.profile: Profile | None = None
-
-        controls = QGroupBox("Profile Settings")
-        c_layout = QVBoxLayout()
-
-        def row(label: str, widget):
-            h = QHBoxLayout()
-            h.addWidget(QLabel(label))
-            h.addWidget(widget)
-            c_layout.addLayout(h)
-
-        row("Initial temp (preheat):", self.initial_temp)
-        row("Ramp rate:", self.ramp)
-        row("Hold temp:", self.hold_temp)
-        row("Hold time:", self.hold_time)
-        row("Soak rate:", self.soak)
-        row("End temp:", self.end_temp)
-
-        btns = QHBoxLayout()
-        btns.addWidget(self.btn_generate)
-        btns.addWidget(self.btn_start)
-        btns.addWidget(self.btn_stop)
-        c_layout.addLayout(btns)
-        controls.setLayout(c_layout)
-
-        # NEW: Hold nudge group
-        hold_box = QGroupBox("Hold Nudge (active ONLY during HOLD phase)")
-        hold_layout = QHBoxLayout()
-        hold_layout.addWidget(self.btn_hold_down)
-        hold_layout.addWidget(self.btn_hold_up)
-        hold_layout.addWidget(self.lbl_hold)
-        hold_box.setLayout(hold_layout)
-
-        layout = QVBoxLayout()
-        layout.addWidget(self.btn_emergency_off)
-        layout.addWidget(self.btn_fans)
-        layout.addWidget(controls)
-        layout.addWidget(hold_box)
-        layout.addWidget(self.lbl_status)
-        layout.addWidget(self.lbl_now)
-        layout.addWidget(self.plot)
-        self.setLayout(layout)
-
-        self.btn_generate.clicked.connect(self.on_generate)
-        self.btn_start.clicked.connect(self.on_start)
-        self.btn_stop.clicked.connect(self.on_stop)
-        self.btn_emergency_off.clicked.connect(self.on_emergency_off)
-        self.btn_fans.clicked.connect(self.on_toggle_fans)
-
-        # NEW: hold nudge actions
-        self.btn_hold_down.clicked.connect(lambda: self.on_hold_nudge(-HOLD_NUDGE_STEP_C))
-        self.btn_hold_up.clicked.connect(lambda: self.on_hold_nudge(+HOLD_NUDGE_STEP_C))
-
-        self.worker: ControlThread | None = None
-        self._in_hold_last = False
-
-    def _set_fans_ui(self, on: bool):
-        self.fans_on = bool(on)
-        if self.fans_on:
-            self.btn_fans.setText("Fans: ON")
-            self.btn_fans.setStyleSheet("font-weight: 700;")
-        else:
-            self.btn_fans.setText("Fans: OFF")
-            self.btn_fans.setStyleSheet("")
-
-    def on_toggle_fans(self):
-        try:
-            if self.fans_on:
-                self.fans.off()
-                self._set_fans_ui(False)
-                self.lbl_status.setText("Status: fans OFF")
-            else:
-                self.fans.on()
-                self._set_fans_ui(True)
-                self.lbl_status.setText("Status: fans ON")
-        except Exception as e:
-            QMessageBox.critical(self, "Fan toggle failed", str(e))
-
-    def _clear_history(self):
-        self.hist_t_min.clear()
-        self.hist_sp.clear()
-        self.hist_avg.clear()
-        self.hist_pv.clear()
-        self.hist_t0.clear()
-        self.hist_t1.clear()
-        self.hist_t2.clear()
-
-        self.curve_sp.setData([], [])
-        self.curve_avg.setData([], [])
-        self.curve_pv.setData([], [])
-        self.curve_t0.setData([], [])
-        self.curve_t1.setData([], [])
-        self.curve_t2.setData([], [])
-
-        self._last_plot_update_t = 0.0
-
-    def on_emergency_off(self):
-        if self.worker is not None:
-            self.worker.force_heater_off()
-        self.lbl_status.setText("Status: EMERGENCY OFF pressed — heater forced OFF")
-
-    def on_generate(self):
-        try:
-            start_for_profile = float(self.initial_temp.value())
-
-            self.profile = build_profile(
-                start_temp_c=start_for_profile,
-                ramp_c_per_min=float(self.ramp.value()),
-                hold_temp_c=float(self.hold_temp.value()),
-                hold_time_min=float(self.hold_time.value()),
-                soak_c_per_min=float(self.soak.value()),
-                end_temp_c=float(self.end_temp.value()),
-            )
-
-            self._clear_history()
-
-            self.lbl_status.setText(
-                f"Status: profile generated (preheat to {self.initial_temp.value():.1f} °C, "
-                f"hold window {self.profile.hold_start_s}s..{self.profile.hold_end_s}s, main length {self.profile.total_s}s)"
-            )
-
-        except Exception as e:
-            QMessageBox.critical(self, "Generate profile failed", str(e))
-
-    def on_start(self):
-        if self.profile is None:
-            QMessageBox.warning(self, "No profile", "Generate the profile first.")
-            return
-
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self.btn_generate.setEnabled(False)
-
-        # Hold nudge buttons start disabled; they will enable automatically in HOLD phase
-        self.btn_hold_down.setEnabled(False)
-        self.btn_hold_up.setEnabled(False)
-        self.lbl_hold.setText("Hold adjust: waiting for HOLD phase...")
-        self._in_hold_last = False
-
-        self._clear_history()
-
-        initial_target = float(self.initial_temp.value())
-
-        try:
-            self.worker = ControlThread(profile=self.profile, initial_target_c=initial_target)
-        except Exception as e:
-            QMessageBox.critical(self, "Start failed", str(e))
-            self.btn_start.setEnabled(True)
+            self.btn_generate = QPushButton("Generate Profile")
+            self.btn_start = QPushButton("Start")
+            self.btn_stop = QPushButton("Stop")
             self.btn_stop.setEnabled(False)
-            self.btn_generate.setEnabled(True)
-            return
 
-        self.worker.update.connect(self.on_update)
-        self.worker.fault.connect(self.on_fault)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.start()
+            self.btn_emergency_off = QPushButton("⛔ EMERGENCY HEATER OFF")
+            self.btn_emergency_off.setMinimumHeight(70)
+            self.btn_emergency_off.setStyleSheet("""
+                QPushButton { font-size: 22px; font-weight: 800; background-color: #b00020;
+                              color: white; border-radius: 12px; padding: 12px; }
+                QPushButton:pressed { background-color: #7a0016; }
+            """)
 
-        self.lbl_status.setText("Status: running (reading Pico + calibrated+LPF temps + PWM heater)")
+            self.btn_hold_down = QPushButton("▼ Hold -")
+            self.btn_hold_up = QPushButton("▲ Hold +")
+            for b in (self.btn_hold_down, self.btn_hold_up):
+                b.setEnabled(False)
+                b.setMinimumHeight(40)
+            self.lbl_hold = QLabel("Hold adjust: --")
+            self.lbl_hold.setStyleSheet("font-weight: 700;")
 
-    def on_stop(self):
-        if self.worker is not None:
-            self.worker.stop()
-        self.lbl_status.setText("Status: stopping...")
+            self.lbl_sensors = QLabel("Sensors: --")
+            self.lbl_sensors.setStyleSheet("font-weight: 700;")
+            self.lbl_status = QLabel(f"Status: idle | fans always ON | {Path(CALIBRATION_CSV_PATH).name}")
+            self.lbl_now = QLabel("stage=-- | t=-- min | SP=-- °C | PV=-- °C | duty=--")
 
-    # NEW
-    def on_hold_nudge(self, delta_c: float):
-        if self.worker is None:
-            return
-        # Only meaningful during HOLD; thread will ignore outside HOLD anyway
-        self.worker.adjust_hold(delta_c)
+            pg.setConfigOptions(antialias=True)
+            self.plot = pg.PlotWidget()
+            self.plot.setLabel("bottom", "Time (min)")
+            self.plot.setLabel("left", "Temperature (°C)")
+            self.plot.addLegend()
+            self.curves = {
+                "sp": self.plot.plot([], [], name="Setpoint", pen=pg.mkPen(width=3)),
+                "avg": self.plot.plot([], [], name="Average (PV)", pen=pg.mkPen("y", width=2)),
+                "t0": self.plot.plot([], [], name="Sensor 0", pen=pg.mkPen("r", width=1)),
+                "t1": self.plot.plot([], [], name="Sensor 1", pen=pg.mkPen("g", width=1)),
+                "t2": self.plot.plot([], [], name="Sensor 2", pen=pg.mkPen("c", width=1)),
+            }
+            max_samples = max(10, int(HISTORY_WINDOW_MIN * 60.0 * CONTROL_LOOP_HZ))
+            self.hist = {k: deque(maxlen=max_samples) for k in ("t", *self.curves)}
+            self._last_plot_t = 0.0
 
-    def _maybe_redraw_plot(self):
-        now = time.time()
-        if (now - self._last_plot_update_t) < self._plot_period_s:
-            return
-        self._last_plot_update_t = now
+            self.profile: Profile | None = None
+            self.worker = None
+            self._in_hold_last = False
 
-        t = list(self.hist_t_min)
-        self.curve_sp.setData(t, list(self.hist_sp))
-        self.curve_avg.setData(t, list(self.hist_avg))
-        self.curve_pv.setData(t, list(self.hist_pv))
-        self.curve_t0.setData(t, list(self.hist_t0))
-        self.curve_t1.setData(t, list(self.hist_t1))
-        self.curve_t2.setData(t, list(self.hist_t2))
+            controls = QGroupBox("Profile Settings")
+            c_layout = QVBoxLayout()
+            for label, w in (("Initial temp (preheat):", self.initial_temp), ("Ramp rate:", self.ramp),
+                             ("Hold temp:", self.hold_temp), ("Hold time:", self.hold_time),
+                             ("Soak rate:", self.soak), ("End temp:", self.end_temp)):
+                h = QHBoxLayout()
+                h.addWidget(QLabel(label))
+                h.addWidget(w)
+                c_layout.addLayout(h)
+            btns = QHBoxLayout()
+            for b in (self.btn_generate, self.btn_start, self.btn_stop):
+                btns.addWidget(b)
+            c_layout.addLayout(btns)
+            controls.setLayout(c_layout)
 
-    def on_update(self, d: dict):
-        stage = d.get("stage", "--")
-        sp = float(d.get("setpoint_c", float("nan")))
-        pv = float(d.get("actual_c", float("nan")))
-        temps = d.get("temps_c", [float("nan"), float("nan"), float("nan")])
-        t0, t1, t2 = (float(temps[0]), float(temps[1]), float(temps[2]))
-        forced = bool(d.get("forced_off", False))
-        duty = float(d.get("duty", 0.0))
+            hold_box = QGroupBox("Hold Nudge (active ONLY during HOLD phase)")
+            hold_layout = QHBoxLayout()
+            for w in (self.btn_hold_down, self.btn_hold_up, self.lbl_hold):
+                hold_layout.addWidget(w)
+            hold_box.setLayout(hold_layout)
 
-        t_total_s = int(d.get("t_total_s", 0))
-        t_min = t_total_s / 60.0
+            layout = QVBoxLayout()
+            for w in (self.btn_emergency_off, controls, hold_box, self.lbl_status, self.lbl_sensors,
+                      self.lbl_now, self.plot):
+                layout.addWidget(w)
+            self.setLayout(layout)
 
-        vals = [t0, t1, t2]
-        good = [x for x in vals if not math.isnan(x)]
-        avg = sum(good) / len(good) if good else float("nan")
+            self.btn_generate.clicked.connect(self.on_generate)
+            self.btn_start.clicked.connect(self.on_start)
+            self.btn_stop.clicked.connect(self.on_stop)
+            self.btn_emergency_off.clicked.connect(self.on_emergency_off)
+            self.btn_hold_down.clicked.connect(lambda: self.worker and self.worker.adjust_hold(-HOLD_NUDGE_STEP_C))
+            self.btn_hold_up.clicked.connect(lambda: self.worker and self.worker.adjust_hold(+HOLD_NUDGE_STEP_C))
 
-        # Append to bounded buffers (memory stays constant)
-        self.hist_t_min.append(t_min)
-        self.hist_sp.append(sp)
-        self.hist_avg.append(avg)
-        self.hist_pv.append(pv)
-        self.hist_t0.append(t0)
-        self.hist_t1.append(t1)
-        self.hist_t2.append(t2)
+        def _clear_history(self):
+            for d in self.hist.values():
+                d.clear()
+            for c in self.curves.values():
+                c.setData([], [])
+            self._last_plot_t = 0.0
 
-        self._maybe_redraw_plot()
+        def _set_running(self, running: bool):
+            self.btn_start.setEnabled(not running)
+            self.btn_generate.setEnabled(not running)
+            self.btn_stop.setEnabled(running)
+            self.btn_hold_down.setEnabled(False)
+            self.btn_hold_up.setEnabled(False)
+            self._in_hold_last = False
 
-        heater_txt = "FORCED OFF" if forced else ("PWM")
-        note = d.get("note", "")
-        note_txt = f" | {note}" if note else ""
+        def on_emergency_off(self):
+            if self.worker is not None:
+                self.worker.force_heater_off()
+            self.lbl_status.setText("Status: EMERGENCY OFF pressed — heater forced OFF")
 
-        # NEW: manage HOLD nudge enable/disable + show current offset/target
-        in_hold = bool(d.get("in_hold", False))
-        hold_target = d.get("hold_target_c", float("nan"))
-        hold_offset = float(d.get("hold_offset_c", 0.0))
+        def on_generate(self):
+            try:
+                self.profile = build_profile(self.initial_temp.value(), self.ramp.value(), self.hold_temp.value(),
+                                             self.hold_time.value(), self.soak.value(), self.end_temp.value())
+                self._clear_history()
+                self.lbl_status.setText(
+                    f"Status: profile generated (preheat to {self.initial_temp.value():.1f} °C, hold window "
+                    f"{self.profile.hold_start_s}s..{self.profile.hold_end_s}s, length {self.profile.total_s}s)")
+            except Exception as e:
+                QMessageBox.critical(self, "Generate profile failed", str(e))
 
-        if in_hold != self._in_hold_last:
-            self.btn_hold_down.setEnabled(in_hold)
-            self.btn_hold_up.setEnabled(in_hold)
-            self._in_hold_last = in_hold
+        def on_start(self):
+            if self.profile is None:
+                QMessageBox.warning(self, "No profile", "Generate the profile first.")
+                return
+            try:
+                self.worker = ControlThread(profile=self.profile, initial_target_c=self.initial_temp.value())
+            except Exception as e:
+                QMessageBox.critical(self, "Start failed", str(e))
+                return
+            self._set_running(True)
+            self.lbl_hold.setText("Hold adjust: waiting for HOLD phase...")
+            self._clear_history()
+            self.worker.update.connect(self.on_update)
+            self.worker.fault.connect(self.on_fault)
+            self.worker.finished.connect(self.on_finished)
+            self.worker.start()
+            self.lbl_status.setText("Status: running")
 
-        if in_hold and (not math.isnan(float(hold_target))):
-            self.lbl_hold.setText(
-                f"Hold adjust: offset {hold_offset:+.1f} °C | current hold target {float(hold_target):.1f} °C "
-                f"(step {HOLD_NUDGE_STEP_C:.1f} °C/click)"
-            )
-        else:
-            self.lbl_hold.setText("Hold adjust: (inactive) — buttons enable during HOLD phase only")
+        def on_stop(self):
+            if self.worker is not None:
+                self.worker.stop()
+            self.lbl_status.setText("Status: stopping...")
 
-        self.lbl_now.setText(
-            f"stage={stage} | t={t_min:>6.2f} min | SP={sp:>6.1f} °C | PV={pv:>6.2f} °C | avg={avg:>6.2f} °C"
-            f" | T0/T1/T2={t0:>6.2f}/{t1:>6.2f}/{t2:>6.2f} | heater={heater_txt} | duty={duty:0.2f}{note_txt}"
-        )
+        def on_update(self, d: dict):
+            temps = d["temps_c"]
+            ok = d["sensor_ok"]
+            sp, pv, duty = d["setpoint_c"], d["actual_c"], d["duty"]
+            t_min = d["t_total_s"] / 60.0
 
-        if stage == "initial" and (not math.isnan(pv)) and pv >= (sp - INITIAL_BAND_C):
-            self.lbl_status.setText("Status: preheat reached — starting main cycle...")
-        if d.get("done", False):
-            self.lbl_status.setText("Status: profile complete (heater OFF)")
+            for k, v in (("t", t_min), ("sp", sp), ("avg", pv), ("t0", temps[0]), ("t1", temps[1]), ("t2", temps[2])):
+                self.hist[k].append(v)
+            now = time.time()
+            if now - self._last_plot_t >= 1.0 / PLOT_HZ:
+                self._last_plot_t = now
+                t = list(self.hist["t"])
+                for k, c in self.curves.items():
+                    c.setData(t, list(self.hist[k]), connect="finite")
 
-    def on_fault(self, msg: str):
-        QMessageBox.critical(self, "Fault", msg)
-        self.lbl_status.setText(f"Status: fault — {msg}")
-        self.on_stop()
+            self.lbl_sensors.setText("Sensors: " + "  ".join(
+                f"T{i}={temps[i]:.2f} °C" if ok[i] else f"T{i}=FAULT (dropped)" for i in range(3)))
+            self.lbl_sensors.setStyleSheet("font-weight: 700;" + ("" if all(ok) else " color: #b00020;"))
 
-    def on_finished(self):
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        self.btn_generate.setEnabled(True)
+            in_hold = d["in_hold"]
+            if in_hold != self._in_hold_last:
+                self.btn_hold_down.setEnabled(in_hold)
+                self.btn_hold_up.setEnabled(in_hold)
+                self._in_hold_last = in_hold
+            if in_hold:
+                self.lbl_hold.setText(f"Hold adjust: offset {d['hold_offset_c']:+.1f} °C | hold target "
+                                      f"{d['hold_target_c']:.1f} °C (step {HOLD_NUDGE_STEP_C:.1f} °C/click)")
+            else:
+                self.lbl_hold.setText("Hold adjust: (inactive) — buttons enable during HOLD phase only")
 
-        self.btn_hold_down.setEnabled(False)
-        self.btn_hold_up.setEnabled(False)
-        self.lbl_hold.setText("Hold adjust: --")
+            heater = "FORCED OFF" if d["forced_off"] else "PWM"
+            self.lbl_now.setText(f"stage={d['stage']} | t={t_min:6.2f} min | SP={sp:6.1f} °C | PV={pv:6.2f} °C"
+                                 f" | heater={heater} | duty={duty:0.2f} | {d['note']}")
+            if d["done"]:
+                self.lbl_status.setText("Status: profile complete (heater OFF, fans ON)")
 
-        self.worker = None
+        def on_fault(self, msg: str):
+            self.lbl_status.setText(f"Status: FAULT — {msg} (heater OFF)")
+            QMessageBox.critical(self, "Fault", msg)
 
-    def closeEvent(self, event):
-        try:
-            self.fans.off()
-        except Exception:
-            pass
+        def on_finished(self):
+            self._set_running(False)
+            self.lbl_hold.setText("Hold adjust: --")
+            self.worker = None
 
-        if self.worker is not None:
-            self.worker.force_heater_off()
-            self.worker.stop()
-            self.worker.wait(2000)
-        event.accept()
+        def closeEvent(self, event):
+            # Fans intentionally stay ON after close (driven by pinctrl).
+            if self.worker is not None:
+                self.worker.force_heater_off()
+                self.worker.stop()
+                self.worker.wait(3000)
+            event.accept()
 
-
-if __name__ == "__main__":
     app = QApplication(sys.argv)
     w = MainWindow()
     w.resize(900, 700)
     w.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    run_gui()

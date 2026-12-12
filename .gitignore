@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+oven.log
+cal_status.txt
+cal_input.txt
+cal_run.out
